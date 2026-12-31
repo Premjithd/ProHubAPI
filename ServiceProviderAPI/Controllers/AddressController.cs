@@ -277,6 +277,66 @@ namespace ServiceProviderAPI.Controllers
         }
 
         /// <summary>
+        /// Reverse-geocode a latitude/longitude pair into a full address.
+        /// Used by the "Use my current location" button on registration.
+        /// Proxies Nominatim's /reverse endpoint (addressdetails=1) so the browser
+        /// avoids CORS/rate-limit issues; results cached 24 h (coords rounded to ~11 m).
+        /// </summary>
+        [HttpGet("reverse")]
+        public async Task<IActionResult> ReverseGeocode(
+            [FromQuery] double lat,
+            [FromQuery] double lon)
+        {
+            if (lat < -90 || lat > 90 || lon < -180 || lon > 180)
+                return BadRequest(new { message = "Invalid coordinates" });
+
+            // Round to 5 dp (~1.1 m) so near-identical taps share a cache entry.
+            var cacheKey = $"addr_reverse:{lat:F5}:{lon:F5}";
+            if (_cache.TryGetValue(cacheKey, out object? cached))
+                return Ok(cached);
+
+            try
+            {
+                await _throttle.WaitAsync(HttpContext.RequestAborted);
+
+                var url = $"https://nominatim.openstreetmap.org/reverse?" +
+                    $"lat={lat.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
+                    $"&lon={lon.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
+                    $"&format=json&addressdetails=1&zoom=18";
+
+                _httpClient.Timeout = TimeSpan.FromSeconds(30);
+
+                var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Add("User-Agent", "ProHub-AddressService/1.0");
+
+                var response = await _httpClient.SendAsync(request, HttpContext.RequestAborted);
+                response.EnsureSuccessStatusCode();
+
+                var content = await response.Content.ReadAsStringAsync();
+                var result = System.Text.Json.JsonSerializer.Deserialize<object>(content);
+
+                _cache.Set(cacheKey, result, TimeSpan.FromHours(24));
+                _logger.LogInformation("Reverse geocode completed for {Lat},{Lon}", lat, lon);
+
+                return Ok(result);
+            }
+            catch (HttpRequestException ex)
+            {
+                _logger.LogError("Reverse geocode error {Lat},{Lon}: {Msg}", lat, lon, ex.Message);
+                return StatusCode(502, new { message = "Error calling address service" });
+            }
+            catch (TaskCanceledException)
+            {
+                return StatusCode(504, new { message = "Address service timeout" });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("Reverse geocode failed {Lat},{Lon}: {Msg}", lat, lon, ex.Message);
+                return StatusCode(500, new { message = "Internal server error" });
+            }
+        }
+
+        /// <summary>
         /// Get detailed address information for a place
         /// </summary>
         /// <param name="placeId">Nominatim place ID</param>
